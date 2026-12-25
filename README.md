@@ -72,6 +72,7 @@ deleting it first so Hubitat re-runs driver selection.
 | Zemismart ZM25TQ tubular motor | TS0601 | `_TZE200_fzo2pocs`, `_TZE200_udank5zs` | Limit-setting DPs 103–105; `_TZE200_fzo2pocs` has two firmware versions |
 | Zemismart ZM25RX rechargeable roller motor (ZM25RX-0.8/30) | TS0601 | `_TZE200_7eue9vhc` | |
 | Zemismart ZM16B tubular motor | TS0601 | `_TZE284_3mzb0sdz` | Position DP 8, target DP 9 |
+| Zemismart Zigbee chain blind controller | TS0601 | `_TZE284_libht6ua` | Sends Stop before its final position |
 | Zemismart ZM25EL tubular motor | TS0601 | `_TZE200_68nvbio9` | |
 | Zemismart tubular motor | TS0601 | `_TZE200_4vobcgd3` | |
 | Zemismart AM15 tubular roller blind motor | TS0601 | `_TZE200_iossyxra` | |

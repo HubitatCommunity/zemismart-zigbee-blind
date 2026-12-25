@@ -49,6 +49,13 @@
  * 3.5.1 (2025-03-11) [kkossev]   - TS0601 _TZE284_myikb7qz Tuya DPs updates - Tnx @dan18 (does it use ZM85 calibration commands?) ; added Ping() command; added Refresh() command; finally replaced Presence w/ healthCheck !
  * 3.6.0 (2025-09-14) [kkossev]   - moved to https://github.com/HubitatCommunity/zemismart-zigbee-blind repository.
  * 3.6.1 (2026-04-01) [kkossev]   - fixed importURL; added TS0601 _TZE284_3mzb0sdz ZM16B Tubular motor @pomonabill22
+ * 3.6.1-hr1 (2026-12-19) [HomersRevenge] - windowShade shows 'opening'/'closing' while the blind moves (also for the hand-held remote) and the correct
+ *                                  open/closed/partially open state when it stops; stop detection learns each motor's report interval (no timeout tuning,
+ *                                  'Position report timeout' is now only an upper limit); direction follows the whole move so bounces don't flip it;
+ *                                  the position sent right after a motor Stop is taken as the final position; one-off jumps to 0%/100% are ignored;
+ *                                  ZM16B _TZE284_3mzb0sdz: DP3 is not a position, waits for the final DP8 position; added _TZE284_libht6ua fingerprint
+ * 3.6.1-hr2 (2026-12-25) [HomersRevenge] - setPosition()/setLevel() always send the command to the motor, even when the stored position is already within 1%
+ *                                  (a stale stored position made e.g. Alexa 0% do nothing)
  *
  *                                TODO: https://github.com/Koenkk/zigbee2mqtt/issues/17436#issuecomment-1537534974  - ZM25TQ calibration commands 
  *                                TODO: evaluate whether adding retries for setPos is possible : https://community.hubitat.com/t/release-zemismart-zigbee-blind-driver/67525/371?u=kkossev
@@ -59,7 +66,7 @@ import groovy.transform.Field
 import hubitat.zigbee.zcl.DataType
 
 private String textVersion() {
-    return '3.6.1 - 2026-04-01 10:30 PM'
+    return '3.6.1-hr2 - 2026-12-25'
 }
 
 private String textCopyright() {
@@ -163,6 +170,7 @@ metadata {
         fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE600_ogyg1y6b' ,deviceJoinName: 'Nova Digital ZBCMR-01 Roller Blind Motor'   // not tested
         fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE200_cpbo62rn' ,deviceJoinName: 'Tuya LY-108 Cover'                 // not tested
         fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE200_libht6ua' ,deviceJoinName: 'Tuya Zigbee Curtain Motor'         // not tested
+        fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE284_libht6ua' ,deviceJoinName: 'ZemiSmart Zigbee Chain Blind Controller'    // chain drive controller, tested 2026-12
         fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE200_zvo63cmo' ,deviceJoinName: 'Tuya Zigbee Curtain Motor'         // not tested
         fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE200_g5xqosu7' ,deviceJoinName: 'Tuya Zigbee Blind Motor'           // not tested
         fingerprint profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE204_g5xqosu7' ,deviceJoinName: 'Tuya Zigbee Blind Motor'           // not tested
@@ -379,7 +387,7 @@ void checkDriverVersion() {
 void configure(boolean fullInit = true) {
     state.copyright = textCopyright()
 
-    if (state.target == null || state.target < 0 || state.target > 100) { state.target = 0 }
+    if (state.target == null || state.target < INVALID_POSITION || state.target > 100) { state.target = INVALID_POSITION }
     state.isTargetRcvd = false
 
     sendEvent(name: 'numberOfButtons', value: 5, type: 'digital')
@@ -566,8 +574,9 @@ void parseNonTuyaMessage(final Map descMap) {
                     int dataValue = zigbee.convertHexToInt(descMap?.value)
                     logInfo "WindowCovering cluster ${descMap?.cluster} attribute CurrentPositionLiftPercentage ${descMap?.attrId} value : ${dataValue}"
                     restartPositionReportTimeout()
-                    updateWindowShadeArrived(dataValue)
-                    updatePosition(dataValue)
+                    if (updateWindowShadeFromReport(dataValue)) {
+                        updatePosition(dataValue)
+                    }
                 }
                 else if (descMap?.attrId == 'F000') {
                     int val = zigbee.convertHexToInt(descMap?.value)
@@ -633,19 +642,24 @@ void parseSetDataResponse(final Map descMap) {
     def data = descMap.data
     int dp = zigbee.convertHexToInt(data[2])
     int dataValue = zigbee.convertHexToInt(data[6..-1].join())
+    logDebug "motor message DP${dp} = ${dataValue}"
     switch (dp) {
         case 0x01 :      // DP_ID_COMMAND
-            restartPositionReportTimeout()
             if (dataValue == getDpCommandOpen()) {        // OPEN - typically 0x00
                 logDebug("parse (01): opening (DP=1, data=${dataValue})")
                 updateWindowShadeOpening()
+                restartStopDetectionFromMotor()
             }
             else if (dataValue == getDpCommandStop()) {    // STOP - typically 0x01
                 logDebug("parse (01): stopping (DP=1, data=${dataValue})")
+                state.stopPendingMs = now()         // the motor usually sends its final position right after this
+                updateWindowShadeArrived((device.currentValue('position', true) ?: 0) as int)
+                scheduleStopDetection(3000L)        // if no final position comes, keep the state shown now
             }
             else if (dataValue == getDpCommandClose()) {   // CLOSE - typically 0x02
                 logDebug("parse (01): closing (DP=1, data=${dataValue})")
                 updateWindowShadeClosing()
+                restartStopDetectionFromMotor()
             }
             else if (dataValue == DP_COMMAND_CONTINUE) {   // CONTINUE - 0x03
                 logDebug("parse (01): continuing (DP=1, data=${dataValue})")
@@ -660,7 +674,7 @@ void parseSetDataResponse(final Map descMap) {
                 if (invertPosition == true) {
                     dataValue = 100 - dataValue
                 }
-                restartPositionReportTimeout()
+                restartStopDetectionFromMotor()
                 if (settings?.mixedDP2reporting == true) {
                     if (state.isTargetRcvd == false) {        // only for setPosition commands; Open and Close do not report the target pos!
                         if (dataValue == state.target) {
@@ -674,8 +688,9 @@ void parseSetDataResponse(final Map descMap) {
                     else {
                         logDebug "parse (02): reveived current position ${dataValue} from mixedDP2reporting device"
                         logDebug("parse (02): moved to position ${dataValue}")
-                        updateWindowShadeMoving(dataValue)
-                        updatePosition(dataValue)
+                        if (updateWindowShadeFromReport(dataValue)) {
+                            updatePosition(dataValue)
+                        }
                     }
                 }
                 else {                                        // for all other models - this is the Target position
@@ -690,7 +705,10 @@ void parseSetDataResponse(final Map descMap) {
             break
 
         case 0x03 :     // DP_ID_CURRENT_POSITION:  Current Position or Moes Cover Calibration
-            if (isMoesCoverSwitch()) {
+            if (isZM16B()) {
+                logDebug("parse (03): ZM16B DP3 = ${dataValue} (not a position; the position is DP8)")
+            }
+            else if (isMoesCoverSwitch()) {
                 logDebug("parse (03): Moes Cover Calibration DP ${dp} value = ${dataValue}")
             }
             else {      // all other models - this is the Current position
@@ -705,8 +723,9 @@ void parseSetDataResponse(final Map descMap) {
                     else { // TODO - same filtering for AM43 !
                         restartPositionReportTimeout()
                     }
-                    updateWindowShadeArrived(dataValue)
-                    updatePosition(dataValue)
+                    if (updateWindowShadeFromReport(dataValue)) {
+                        updatePosition(dataValue)
+                    }
                 } else {
                     logWarn "parse (03): Unexpected DP_ID_CURRENT_POSITION dataValue=${dataValue}"
                 }
@@ -745,6 +764,7 @@ void parseSetDataResponse(final Map descMap) {
                     // we do not know in which direction the motor is moving ..
                     sendEvent(name:'windowShade', value: 'moving', type: 'physical')
                     sendEvent(name:'targetPosition', value: '?', type: 'digital')
+                    state.target = INVALID_POSITION     // target unknown for remote moves; arrival is found from the limits or the report timeout
                     logInfo "movement command from remote (${dataValue})"
                     //updateWindowShadeOpening()
                 } /*else if (dataValue == 1) {
@@ -753,7 +773,7 @@ void parseSetDataResponse(final Map descMap) {
                 } */else {
                     logWarn "parse (07): Unexpected DP_ID_COMMAND_REMOTE (data=${descMap.data} dataValue=${dataValue})"
                 }
-                restartPositionReportTimeout()
+                restartStopDetectionFromMotor()
             }
             break
         case 0x08:      // also, for unknown curtain motors : Countdown  {“range”:[“cancel”,“1h”,“2h”,“3h”,“4h”],“type”:“enum”}
@@ -764,8 +784,9 @@ void parseSetDataResponse(final Map descMap) {
                     }
                     logDebug("parse (08): ZM16B current position=${dataValue}")
                     restartPositionReportTimeout()
-                    updateWindowShadeArrived(dataValue)
-                    updatePosition(dataValue)
+                    if (updateWindowShadeFromReport(dataValue)) {
+                        updatePosition(dataValue)
+                    }
                 }
                 else {
                     logWarn "parse (08): Unexpected ZM16B current position value=${dataValue}"
@@ -974,11 +995,122 @@ private void updatePosition(final int position) {
     else {
         sendEvent(name:'switch', value: 'on')
     }
-    if (isWithinOne(position)) {
+    if (isAtTarget(position)) {
         logDebug "updatePosition(${position}): <b>arrived!</b>"
         updateWindowShadeArrived(position)
         stopPositionReportTimeout()    // added 12/30/2022
     }
+}
+
+// true when a valid target is known and the position is within 1 of it
+private boolean isAtTarget(final int position) {
+    Integer target = state.target as Integer
+    return target != null && target >= 0 && target <= 100 && Math.abs(position - target) <= 1
+}
+
+// Called with a current position report, BEFORE updatePosition() stores it.
+// Shows 'opening' / 'closing' while the reported position keeps changing, and the final state once the blind has arrived.
+// Returns false when the report looks spurious and should be ignored (position is then not updated).
+private boolean updateWindowShadeFromReport(final int position) {
+    if (isZM85EL() || isAM43()) {           // these report the current position only once, on arrival
+        updateWindowShadeArrived(position)
+        return true
+    }
+    Integer lastPosition = device.currentValue('position') as Integer
+    String currentState = device.currentValue('windowShade') ?: 'unknown'
+    logDebug "position report ${position}% (was ${lastPosition}%, state ${currentState})"
+    boolean atClosedLimit = position <= (settings?.maxClosedPosition ?: 0)
+    boolean atOpenLimit = position >= (settings?.minOpenPosition ?: 100)
+    if (!isZM16B() && lastPosition != null && (atClosedLimit || atOpenLimit) && Math.abs(position - lastPosition) > 20
+            && !(atClosedLimit && currentState == 'closing') && !(atOpenLimit && currentState == 'opening')
+            && state.ignoredLimitReport != position) {
+        // e.g. the motor reports 0% for an instant when the remote starts a move from 51%; a repeat of the same value is accepted
+        logDebug "ignoring position report ${position}% (jump from ${lastPosition}% while ${currentState})"
+        state.ignoredLimitReport = position
+        return false
+    }
+    state.remove('ignoredLimitReport')
+    long nowMs = now()
+    Long stopPendingMs = state.stopPendingMs as Long
+    if (stopPendingMs != null) {
+        state.remove('stopPendingMs')
+        if (nowMs - stopPendingMs < 3000) {
+            // final position sent by the motor after it reported Stop: not a new movement
+            logDebug "final position ${position}% after stop"
+            state.remove('moveStart')
+            state.remove('lastReportMs')
+            updateWindowShadeArrived(position)
+            stopPositionReportTimeout()
+            return true
+        }
+    }
+    boolean isMoving = currentState in ['opening', 'closing', 'moving']      // 'moving' = remote pressed, direction not known yet
+    if (isMoving && lastPosition == position && !atClosedLimit && !atOpenLimit) {
+        scheduleStopDetection()     // repeated report while moving: keep the state; a short silence after it ends the move
+        return true
+    }
+    if (lastPosition == null || lastPosition == position || atClosedLimit || atOpenLimit || isAtTarget(position)) {
+        updateWindowShadeArrived(position)
+        stopPositionReportTimeout()
+        return true
+    }
+    boolean justStopped = (nowMs - ((state.arrivedMs ?: 0) as long)) < 5000
+    if (!isMoving && justStopped && Math.abs(position - lastPosition) <= 2) {
+        // small jitter just after a stop (the motor settling): not a new movement
+        logDebug "updateWindowShadeFromReport: settling report ${lastPosition} -> ${position}, treating as arrived"
+        updateWindowShadeArrived(position)
+        stopPositionReportTimeout()
+        return true
+    }
+    if (currentState != 'opening' && currentState != 'closing') {                    // a new movement starts here
+        state.moveStart = lastPosition
+        state.lastReportMs = null
+    }
+    // learn how often the motor reports while moving (rolling average, kept between moves)
+    Long lastReportMs = state.lastReportMs as Long
+    if (lastReportMs != null) {
+        long interval = nowMs - lastReportMs
+        if (interval >= 100 && interval <= 10000) {
+            Long avg = state.reportIntervalMs as Long
+            state.reportIntervalMs = (avg == null) ? interval : (long)((avg * 3 + interval) / 4)
+        }
+    }
+    state.lastReportMs = nowMs
+    // direction of the whole move, so a small bounce does not flip opening/closing
+    int moveStart = (state.moveStart != null) ? (state.moveStart as int) : lastPosition
+    String newState = position > moveStart ? 'opening' : (position < moveStart ? 'closing' : (position > lastPosition ? 'opening' : 'closing'))
+    if (newState == 'opening') {
+        updateWindowShadeOpening()
+    }
+    else {
+        updateWindowShadeClosing()
+    }
+    scheduleStopDetection()
+    return true
+}
+
+// For motor status messages that are not position reports: only (re)arm a short stop check while the blind is moving.
+private void restartStopDetectionFromMotor() {
+    String currentState = device.currentValue('windowShade') ?: 'unknown'
+    if (currentState in ['opening', 'closing', 'moving']) {
+        if (isZM16B()) {
+            runInMillis(60000, 'endOfMovement', [overwrite: true])     // ZM16B sends its position only at the end of the move
+        }
+        else {
+            scheduleStopDetection(5000L)    // allow time for the first position report after the motor starts
+        }
+    }
+}
+
+// Declares the movement finished when the motor goes quiet for ~2.5 of its usual report intervals.
+// The 'Position report timeout' preference is only the upper limit, so it does not need tuning.
+private void scheduleStopDetection(long minMs = 1500L) {
+    Long avg = state.reportIntervalMs as Long
+    long wait = (avg != null) ? (long)(avg * 2.5) : 3000L
+    long maxWait = (settings?.positionReportTimeout ?: POSITION_UPDATE_TIMEOUT) as long
+    wait = Math.max(minMs, Math.min(wait, maxWait))
+    logDebug "scheduleStopDetection: stop declared after ${wait} ms without a report (report interval ${avg} ms)"
+    runInMillis(wait, 'endOfMovement', [overwrite: true])
 }
 
 private void updateSpeed(final int speed) {
@@ -1032,6 +1164,8 @@ private void updateWindowShadeArrived(int positionParam=null) {
         position = device.currentValue('position') ?: INVALID_POSITION
     }
     logDebug("updateWindowShadeArrived: position=${position}")
+    state.arrivedMs = now()
+    state.remove('moveStart')          // any arrival ends the current move
     if (position == INVALID_POSITION || position < 0 || position > 100) {
         logWarn 'updateWindowShadeArrived: Need to setup limits on device'
         sendEvent(name: 'windowShade', value: 'unknown')
@@ -1147,6 +1281,7 @@ void stopPositionChange() {
     int dpCommandStop = getDpCommandStop()
     logDebug "sending command stopPositionChange (${dpCommandStop})"
     restartPositionReportTimeout()
+    state.target = INVALID_POSITION
     sendEvent(name: 'targetPosition', value: '?', type: 'digital')
     if (isTS130F()) {
         sendZigbeeCommands(zigbee.command(0x0102, dpCommandStop as int, [destEndpoint:0x01], delay = 200))
@@ -1169,14 +1304,9 @@ void setPosition(BigDecimal positionParam) {
     }
     state.target = position
     sendEvent(name: 'targetPosition', value: position, type: 'digital')
-    if (isWithinOne(position)) {
-        // Motor is off by one sometimes, so set it to desired value if within one
-        //    sendEvent(name: "position", value: position)
-        logDebug('setPosition: no need to move!')
-        updateWindowShadeArrived(position)
-        state.isTargetRcvd = false
-        return null
-    }
+    // The command is always sent: the stored position can be stale (e.g. the blind was moved while a report was missed),
+    // and skipping it made 'set to 0%' do nothing when the hub already thought the blind was at 0-1%.
+    // If the blind really is there already, the motor simply does not move and the report timeout settles the state.
     updateWindowShadeMoving(position)
     logDebug("setPosition: target is ${position}, currentPosition=${device.currentValue('position')}")
     if (invertPosition == true) {
@@ -1263,7 +1393,10 @@ void push(final BigDecimal buttonNumber) {
 
 // scheduled from restartPositionReportTimeout()
 void endOfMovement() {
-    logWarn 'endOfMovement() timeout!'
+    logDebug 'endOfMovement(): no position report for a while, the blind has stopped'
+    state.remove('moveStart')
+    state.remove('lastReportMs')
+    state.remove('stopPendingMs')
     updateWindowShadeArrived((device.currentValue('position', true) ?: 0) as int)
 }
 
